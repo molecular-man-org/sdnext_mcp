@@ -80,3 +80,7 @@ An MCP server for SD.Next (public repository).
 ## Issues kept true
 
 - Keep the open issues true (WORK-10): each is real work still to do, has at least one label, and its labels say how things stand now. A label the queue reads to skip an issue (`in-progress`, `parked`, `owner-decision`, `question`, `blocked-external`, `needs-migration`, `deferred`) comes off the moment its reason is gone. No two open issues are the same work. End a run with `python3 scripts/issue_hygiene.py` and settle what it lists for the issues you touched; the `repo-cleanup` skill does the whole repository. Never close or relabel without a comment giving the evidence. Why: the queue picks its work by these labels, so a wrong one hides an issue or sends a run at work that cannot be done.
+
+## Review before merge
+
+- A change to logic or tests is read by the reviewer before it merges (WORK-13): run the `code-reviewer` agent (`.claude/agents/code-reviewer.md`) on the pushed head, in a worktree of its own, and post its report on the pull request as it wrote it. A blocking finding is fixed, with a test that fails without the fix, or answered on the pull request, before the merge; after three rounds the pull request is parked. Documentation alone, the kit's update pull request and a dependency pull request are not reviewed. Why: an author's checks cannot catch an author's wrong claim (claude-repo-template issue 237).
