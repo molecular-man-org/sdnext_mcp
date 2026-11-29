@@ -20,7 +20,9 @@ be copied into a project unchanged.
 from __future__ import annotations
 
 import argparse
+import ast
 import datetime
+import hashlib
 import json
 import os
 import re
@@ -30,12 +32,17 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
-STANDARD_VERSION = "3.8"
+STANDARD_VERSION = "3.9"
 RECORD_NAME = "standard.json"
 BASELINE_NAME = "standard-baseline.json"
 MAX_READ_BYTES = 400_000
 HISTORY_DEPTH = 200
 TYPED_LANGUAGE_FILES = 5  # fewer files than this in a language do not call for a type checker
+# The mypy the kit names for a project's Python (Issue #242). The pin lives here: the commented line in the template's
+# scripts/check.sh, docs/ADOPTING.md and this repository's own check carry the same version, and a test holds them equal.
+MYPY_VERSION = "2.4.0"
+MYPY_STEP = f'need uvx && run "python types (mypy)" uvx --quiet "mypy@{MYPY_VERSION}"'
+MYPY_HOW = f"add `{MYPY_STEP}` to scripts/check.sh (claude-repo-template docs/ADOPTING.md)"
 
 DEFAULT_LANES: Dict[str, List[str]] = {
     "builder": [
@@ -75,7 +82,7 @@ SOURCE_SUFFIXES = (".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".go", "
 TEMPLATE_OWNED = ("scripts/standard_check.py", "scripts/ci-verdict.py", "scripts/pr_flow.py", "scripts/fix_workflows.py", "scripts/fix_standard.py",
                   "scripts/vuln-scan.py", "scripts/dep_merge.py", "scripts/work.py", "scripts/automerge.py",
                   "scripts/branch_cleanup.py", "scripts/tidy.py", "scripts/issue_count.py", "scripts/issue_hygiene.py", "scripts/copy_sync.py", "scripts/stale_checks.py", "scripts/daily_release.py", "scripts/migration-new.py", "scripts/ipad-smoke.py", "scripts/failure_issue.py",
-                  "scripts/builder_refresh.py")
+                  "scripts/builder_refresh.py", "scripts/ran_tests.py", "scripts/flaky_summary.py")
 # The owner's categories (2026-10-13). One per app; it sets the defaults for `exposure` and `accounts`, and the
 # last two are out of scope for this standard.
 CATEGORIES: Dict[str, Dict[str, object]] = {
@@ -95,6 +102,7 @@ JS_LOCKFILES = {
     "pnpm-lock.yaml": "pnpm",
     "yarn.lock": "yarn",
 }
+KIT_TEST_FOLDER = "e2e"  # the browser tests the kit ships: npm installs their tools in every web app
 PY_LOCKFILES = ("uv.lock", "poetry.lock", "pdm.lock")
 FROZEN_INSTALL = re.compile(
     r"--frozen-lockfile|\bnpm ci\b|\bbun ci\b|--locked\b|--frozen\b|--immutable\b|--require-hashes\b"
@@ -121,12 +129,37 @@ EAGER_IMAGE = re.compile(r"<img\b(?!(?:=>|[^>])*\bloading=)(?:=>|[^>])*>")
 VIEWPORT_HEIGHT = re.compile(r"(?<![a-zA-Z0-9.])\d+vh\b|(?<![a-zA-Z0-9-])(?:min-|max-)?h-screen\b")
 # A number written where it is used, not named (CODE-1). A name is cheap and the reason lives in it: `retries = MAX_TRIES`,
 # not `retries = 3`. A constant's own definition, 0, 1, 2, 10, 100, 1000 and 0.5 are not counted.
+# How a counted rule counts, when that changed. A rule not named here is method 1. The baseline file records the method
+# each of its counts was taken with ("methods"); `--extend-baseline` re-records, once, a count taken with an older one,
+# so that a kit update which counts differently never turns a rule from pass to fail (Issue #229).
+#   CODE-1 method 2: comments and strings are read in one pass; method 1 hid the numbers between a comment's apostrophe
+#   and the next quote.
+COUNT_METHODS = {"CODE-1": 2}
+FIRST_METHOD = 1
+# The standard version whose checker first counted by each later method. A baseline of that version or later was
+# written by a checker that already counted so, whatever its "methods" says or omits; only an earlier one is method 1.
+# CODE-1 method 2 since 3.9 holds because this ships in v3.9.0, the first tag with standard 3.9: no released checker
+# wrote a 3.9 baseline counting the old way. Were a 3.9 kit tagged without it, the version here must be the next one.
+METHOD_SINCE = {"CODE-1": {2: "3.9"}}
 MAGIC_SUFFIXES = (".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")
 MAGIC_ALLOWED = {0.0, 1.0, 2.0, 10.0, 100.0, 1000.0, 0.5}
 MAGIC_NUMBER = re.compile(r"(?<![\w.])(?:\d+\.\d+|\.\d+|\d+)(?![\w.])")
-MAGIC_STRING = re.compile(r"\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`")
-MAGIC_DOCSTRING = re.compile(r"(?s)(\"\"\"|''').*?\1")
-MAGIC_BLOCK_COMMENT = re.compile(r"/\*.*?\*/", re.S)
+# One pass over a file (CODE-1): the leftmost of a comment or a string wins, so an apostrophe in a comment opens no
+# string and a `//` or `#` inside a string opens no comment. A one-line string ends at the end of its line at the latest.
+# Known blind spot: a regular-expression literal in a script file is not recognised. One that holds a quote (`/"/g`) is
+# read as a string to the end of its line, one that holds a backtick opens a template literal, and the numbers in one
+# (`\d{4}`) are counted.
+MAGIC_ONE_LINE_STRING = r"\"(?:\\.|[^\"\\\n])*\"?|'(?:\\.|[^'\\\n])*'?"
+MAGIC_PYTHON_TOKEN = re.compile(
+    r"#[^\n]*|\"\"\"(?:\\.|[^\\])*?(?:\"\"\"|\Z)|'''(?:\\.|[^\\])*?(?:'''|\Z)|" + MAGIC_ONE_LINE_STRING, re.S)
+MAGIC_SCRIPT_TOKEN = re.compile(r"//[^\n]*|/\*.*?(?:\*/|\Z)|`|" + MAGIC_ONE_LINE_STRING, re.S)
+MAGIC_TEMPLATE_PART = re.compile(r"\\.|`|\$\{", re.S)  # inside a template literal: an escape, its end, or code
+MAGIC_TEMPLATE_CODE = re.compile(MAGIC_SCRIPT_TOKEN.pattern + r"|[{}]", re.S)  # inside the ${...} of one
+# Method 1 of CODE-1, as it counted before Issue #229. Kept for one use: --extend-baseline counts the old way once more,
+# to carry what a project was over its figure across the change of method. Nothing else may call it.
+MAGIC_METHOD_1_STRING = re.compile(r"\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`")
+MAGIC_METHOD_1_DOCSTRING = re.compile(r"(?s)(\"\"\"|''').*?\1")
+MAGIC_METHOD_1_BLOCK_COMMENT = re.compile(r"/\*.*?\*/", re.S)
 MAGIC_CONSTANT = re.compile(r"^\s*(?:export\s+)?(?:const\s+|let\s+|var\s+)?[A-Z][A-Z0-9_]*\s*(?::[^=]+)?=(?!=)")
 MAGIC_SKIP_FILE = re.compile(r"\.d\.ts\Z|\.config\.[a-z]+\Z|(^|/)(migrations|generated)/|(^|/)src/components/ui/")
 TEST_NAME = re.compile(r"\.(test|spec)\.[a-z]+\Z|(^|/)test_[^/]+\.py\Z|_test\.(py|go)\Z")
@@ -197,8 +230,9 @@ def git(root: Path, *args: str) -> Optional[str]:
             encoding="utf-8",
             errors="replace",
             check=False,
+            timeout=120,
         )
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         return None
     if done.returncode != 0:
         return None
@@ -1186,15 +1220,80 @@ def dep_2(repo: Repo) -> Result:
     return bad("CI does not install from the lockfile with a frozen or locked flag (or pip -r a fully pinned requirements file)")
 
 
+def npmrc_settings(text: str) -> Dict[str, List[str]]:
+    """The top-level settings of an `.npmrc`, each with every value it is given (`key[]=` is the key `key`).
+
+    npm reads the file as ini: `;` and `#` open a comment line, a value may be quoted, the key is matched exactly,
+    and a key under a `[section]` heading is not a setting at all (tried with npm 11.19.1, Issue #236).
+    """
+    found: Dict[str, List[str]] = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("["):
+            break
+        if not line or line[0] in ";#" or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        found.setdefault(key[:-2] if key.endswith("[]") else key, []).append(value)
+    return found
+
+
+NPM_AGE_SINCE = "npm obeys min-release-age from 11.10.0 (`npm --version`); an older npm ignores the line in silence"
+
+
+def npm_release_age(repo: Repo, folder: str) -> Optional[str]:
+    """What is wrong with the release-age setting of the npm project in `folder`, or None.
+
+    npm 11.10 and later read `min-release-age` (a number of DAYS) from the `.npmrc` beside the `package.json` they
+    work in; the file of a folder above is not read. `before` in the same file wins over it, and a
+    `min-release-age-exclude` that names a pattern of wildcards alone exempts every package (npm splits each value
+    on commas). A value is never repeated in the detail unless it is a plain number: a line joined to the next by
+    mistake can carry a registry token, and the detail goes to the CI log and the scorecards.
+    """
+    name = (folder + "/" if folder else "") + ".npmrc"
+    if not repo.has(name):
+        return f"no {name} (min-release-age=1)"
+    settings = npmrc_settings(repo.read(name))
+    values = settings.get("min-release-age")
+    if not values:
+        return f"{name} sets no min-release-age"
+    if not re.fullmatch(r"[0-9]{1,9}(?:\.[0-9]{1,9})?", values[-1]):
+        return f"{name}: min-release-age is not a number of days"
+    if float(values[-1]) < 1:
+        return f"{name}: min-release-age is {values[-1]}, under 1 (the unit is days)"
+    if "before" in settings:
+        return f"{name} also sets `before`, which npm obeys in place of min-release-age"
+    patterns = [part.strip() for value in settings.get("min-release-age-exclude", []) for part in value.split(",")]
+    if any(part and not part.strip("*?/") for part in patterns):
+        return f"{name}: min-release-age-exclude exempts every package"
+    return None
+
+
 def dep_3(repo: Repo) -> Result:
-    if not any(JS_LOCKFILES.get(name.rpartition("/")[2]) == "bun" for name in repo.files):
-        return na("not a bun project")
-    found = re.search(r"(?m)^\s*minimumReleaseAge\s*=\s*(\d+)", repo.read("bunfig.toml"))
-    if not found:
-        return bad("bunfig.toml sets no minimumReleaseAge")
-    if int(found.group(1)) < 86400:
-        return bad(f"minimumReleaseAge is {found.group(1)}, under 86400")
-    return ok()
+    if any(JS_LOCKFILES.get(name.rpartition("/")[2]) == "bun" for name in repo.files):
+        found = re.search(r"(?m)^\s*minimumReleaseAge\s*=\s*(\d+)", repo.read("bunfig.toml"))
+        if not found:
+            return bad("bunfig.toml sets no minimumReleaseAge")
+        if int(found.group(1)) < 86400:
+            return bad(f"minimumReleaseAge is {found.group(1)}, under 86400")
+        return ok()
+    # A project npm installs (Issue #236): no bun lockfile anywhere, and a `package-lock.json` beside a `package.json`
+    # somewhere other than the kit's `e2e/`. That folder alone decides nothing: every web app has it, a bun app
+    # included, and a bun app is read as before. Each npm folder is then judged by its own `.npmrc`, `e2e/` too,
+    # because that is the only one npm reads there.
+    folders = sorted(
+        name.rpartition("/")[0]
+        for name in repo.files
+        if name.rpartition("/")[2] == "package-lock.json" and "node_modules/" not in name and repo.has(name[: -len("package-lock.json")] + "package.json")
+    )
+    if not [folder for folder in folders if folder != KIT_TEST_FOLDER]:
+        return na("not a bun or npm project")
+    problems = [problem for problem in (npm_release_age(repo, folder) for folder in folders) if problem]
+    return bad("; ".join(problems) + ". " + NPM_AGE_SINCE) if problems else ok()
 
 
 def dep_5(repo: Repo) -> Result:
@@ -1311,7 +1410,7 @@ def test_3(repo: Repo) -> Result:
             or repo.first("mypy.ini", "pyrightconfig.json") is not None
         )
         if not typed:
-            problems.append("no mypy or pyright configuration")
+            problems.append(f"no mypy or pyright configuration: add a mypy.ini with `strict = True` and `files = ...`, and {MYPY_HOW}")
     return bad("; ".join(problems)) if problems else ok()
 
 
@@ -1338,7 +1437,8 @@ def type_1(repo: Repo) -> Result:
         configured = [n for n in repo.files if n.endswith(("pyproject.toml", "mypy.ini", "setup.cfg"))
                       and PY_TYPE_CONFIG.search(repo.read(n))] + [n for n in repo.files if n.endswith("pyrightconfig.json")]
         if configured and not re.search(r"\b(mypy|pyright)\b", text):
-            problems.append("a Python type configuration, but CI never runs mypy or pyright")
+            problems.append("a Python type configuration, but CI never runs mypy or pyright: run the one the project configured "
+                            f"in scripts/check.sh. For mypy, with a mypy.ini at the root (`strict = True`, `files = ...`), {MYPY_HOW}")
         elif configured and not any(STRICT_PY.search(repo.read(n)) for n in configured):
             problems.append("the Python type checker is not set to strict")
     return bad("; ".join(problems)) if problems else ok()
@@ -1868,34 +1968,476 @@ def ui_3(repo: Repo) -> Result:
     return _count_in(repo, repo.screen_files((".tsx", ".jsx")), HEX_COLOUR)
 
 
-def magic_numbers(text: str, python: bool) -> int:
-    """Numbers in `text` that are neither named nor on the allowed list. Docstrings, strings and comments are
-    removed first, so a sentence is never counted."""
+def _template_end(text: str, start: int) -> int:
+    """Where the template literal whose opening backtick is just before `start` ends. The code in a `${...}` is walked
+    with its own strings, comments and nested templates, so a backtick in there does not end the outer literal.
+    `braces` holds, for each `${` still open, how many `{` deep its code is: a list, not the call stack, so a file of
+    a thousand nested templates is read like any other."""
+    at = start
+    braces: List[int] = []
+    in_text = True  # in the text of a template; False: in the code of the innermost `${`
+    while True:
+        if in_text:
+            part = MAGIC_TEMPLATE_PART.search(text, at)
+            if part is None:
+                return len(text)
+            at = part.end()
+            if part.group() == "`":
+                if not braces:
+                    return at
+                in_text = False  # a template inside code ended: back to that code
+            elif part.group() == "${":
+                braces.append(1)
+                in_text = False
+        else:
+            token = MAGIC_TEMPLATE_CODE.search(text, at)
+            if token is None:
+                return len(text)
+            at = token.end()
+            if token.group() == "`":
+                in_text = True
+            elif token.group() == "{":
+                braces[-1] += 1
+            elif token.group() == "}":
+                braces[-1] -= 1
+                if not braces[-1]:
+                    braces.pop()
+                    in_text = True
+
+
+def magic_code(text: str, python: bool) -> str:
+    """`text` with every comment removed and every string, docstring and template literal replaced by `""`."""
     if python:
-        text = MAGIC_DOCSTRING.sub("", text)
-    text = MAGIC_STRING.sub('""', text)
-    text = MAGIC_BLOCK_COMMENT.sub("", text)
+        return MAGIC_PYTHON_TOKEN.sub(lambda token: "" if token.group().startswith("#") else '""', text)
+    kept: List[str] = []
+    at = 0
+    while True:
+        token = MAGIC_SCRIPT_TOKEN.search(text, at)
+        if token is None:
+            kept.append(text[at:])
+            return "".join(kept)
+        kept.append(text[at:token.start()])
+        at = _template_end(text, token.end()) if token.group() == "`" else token.end()
+        if not token.group().startswith(("//", "/*")):
+            kept.append('""')
+
+
+def magic_code_method_1(text: str, python: bool) -> str:
+    """Method 1 (see MAGIC_METHOD_1_STRING): strings replaced first, then block comments removed, then each line's
+    comment. An apostrophe in a comment pairs with the next quote; that fault is the method, and is kept."""
+    if python:
+        text = MAGIC_METHOD_1_DOCSTRING.sub("", text)
+    text = MAGIC_METHOD_1_STRING.sub('""', text)
+    text = MAGIC_METHOD_1_BLOCK_COMMENT.sub("", text)
+    return "\n".join(re.sub(r"#.*" if python else r"//.*", "", line) for line in text.splitlines())
+
+
+def magic_numbers(text: str, python: bool, clean: Callable[[str, bool], str] = magic_code) -> int:
+    """Numbers in `text` that are neither named nor on the allowed list. Docstrings, strings and comments are
+    removed first (by `clean`), so a sentence is never counted."""
     total = 0
-    for line in text.splitlines():
-        line = re.sub(r"#.*" if python else r"//.*", "", line)
+    for line in clean(text, python).splitlines():
         if MAGIC_CONSTANT.match(line):
             continue
         total += sum(1 for number in MAGIC_NUMBER.findall(line) if float(number) not in MAGIC_ALLOWED)
     return total
 
 
-def code_1(repo: Repo) -> Result:
+def code_1(repo: Repo, clean: Callable[[str, bool], str] = magic_code) -> Result:
     total = 0
     worst: List[Tuple[int, str]] = []
+    unread: List[str] = []
     for name in repo.source_files():
         if not name.endswith(MAGIC_SUFFIXES) or MAGIC_SKIP_FILE.search(name):
             continue
-        hits = magic_numbers(repo.read(name), name.endswith(".py"))
+        try:
+            hits = magic_numbers(repo.read(name), name.endswith(".py"), clean)
+        except RecursionError:  # one file the counter cannot read costs that file's count, never the whole check
+            unread.append(name)
+            continue
         if hits:
             total += hits
             worst.append((hits, name))
     worst.sort(key=lambda item: (-item[0], item[1]))
-    return counted(total, ", ".join(f"{name} {hits}" for hits, name in worst[:3]))
+    detail = ", ".join(f"{name} {hits}" for hits, name in worst[:3])
+    if unread:
+        detail += ("; " if detail else "") + f"not counted, too deeply nested to read: {', '.join(unread[:3])}"
+    return counted(total, detail)
+
+
+# checks: input limits -------------------------------------------------------
+
+JS_SUFFIXES = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")
+JS_REGEX_BEFORE = "(,=:[!&|?{;"  # after one of these a `/` opens a regular expression, not a division
+JS_CHAIN_STEP = re.compile(r"\s*\??\.\s*([A-Za-z_$][\w$]*)\s*\(")
+ZOD_STRING = re.compile(r"\bz\s*\.\s*(?:coerce\s*\.\s*)?(?:string|email|url)\s*\(")
+ZOD_TRIGGER = re.compile(r"\bz\s*\.")
+# What bounds a Zod string's length. `.email()`, `.url()`, `.datetime()`, `.time()`, `.cuid()`, `.cuid2()`,
+# `.base64()`, `.min()`, `.refine()` and `.transform()` do not: each accepts a text of any length.
+ZOD_BOUNDS = frozenset({"max", "length", "uuid", "guid", "ulid", "nanoid", "date", "ip", "ipv4", "ipv6"})
+SUPABASE_FROM = re.compile(r"\.\s*from\s*\(")
+SUPABASE_STORAGE = re.compile(r"\bstorage\s*\??\s*\Z")  # `supabase.storage.from(bucket)` is a file store, not a table
+SUPABASE_WRITES = frozenset({"insert", "update", "upsert", "delete"})
+BROWSER_SOURCE = re.compile(r"\Asrc/")  # the front end of a web project is the root `src/`; `backend/src/` is not
+SERVER_SOURCE = re.compile(r"\.(?:server|functions)\.[a-z]+\Z|(?:^|/)(?:server|functions)/")
+
+
+def js_code(text: str) -> Tuple[str, Dict[int, str]]:
+    """`text` with the inside of every string, template, comment and regular expression blanked (same length, same
+    lines), and the regular expressions that were blanked, by where each began. What is left is code alone, so a
+    bracket or a `.max(` inside a string or a comment is never read as one."""
+    out = list(text)
+    regexes: Dict[int, str] = {}
+    size = len(text)
+    i = 0
+    last = ""  # the last character of code, to tell a regular expression from a division
+    while i < size:
+        char = text[i]
+        if char in "\"'`":
+            j = i + 1
+            while j < size and text[j] != char and (char == "`" or text[j] != "\n"):
+                j += 2 if text[j] == "\\" else 1
+            for k in range(i + 1, min(j, size)):
+                if out[k] != "\n":
+                    out[k] = " "
+            i, last = j + 1, char
+        elif text.startswith("//", i):
+            j = text.find("\n", i)
+            j = size if j < 0 else j
+            out[i:j] = " " * (j - i)
+            i = j
+        elif text.startswith("/*", i):
+            j = text.find("*/", i + 2)
+            j = size if j < 0 else j + 2
+            for k in range(i, j):
+                if out[k] != "\n":
+                    out[k] = " "
+            i = j
+        elif char == "/" and (last == "" or last in JS_REGEX_BEFORE):
+            j, in_class = i + 1, False
+            while j < size and text[j] != "\n" and (in_class or text[j] != "/"):
+                if text[j] == "\\":
+                    j += 1
+                elif text[j] == "[":
+                    in_class = True
+                elif text[j] == "]":
+                    in_class = False
+                j += 1
+            if j < size and text[j] == "/":
+                regexes[i] = text[i + 1:j]
+                out[i + 1:j] = " " * (j - i - 1)
+                i, last = j + 1, "/"
+            else:
+                i, last = i + 1, char  # no closing slash on the line: a division after all
+        else:
+            if not char.isspace():
+                last = char
+            i += 1
+    return "".join(out), regexes
+
+
+def _js_close(code: str, start: int) -> int:
+    """The index just after the bracket that closes the one at `start`, in text `js_code` has blanked."""
+    depth = 0
+    for i in range(start, len(code)):
+        if code[i] in "([{":
+            depth += 1
+        elif code[i] in ")]}":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+    return len(code)
+
+
+def js_chain(code: str, start: int) -> List[Tuple[str, int]]:
+    """The methods chained onto the call whose opening bracket is at `start`: `(name, where its arguments begin)`,
+    in order, across lines. The chain ends at the first thing that is not `.name(`."""
+    steps: List[Tuple[str, int]] = []
+    i = _js_close(code, start)
+    while True:
+        step = JS_CHAIN_STEP.match(code, i)
+        if not step:
+            return steps
+        steps.append((step.group(1), step.end()))
+        i = _js_close(code, step.end() - 1)
+
+
+def bounded_pattern(source: str) -> bool:
+    """True when a regular expression can only match a text of limited length: anchored at both ends, no `*`, `+` or
+    open-ended `{n,}`, and no alternative at the top level (`^a|b$` matches any text that begins with a)."""
+    if not (source.startswith("^") and source.endswith("$") and not source.endswith("\\$")):
+        return False
+    plain = re.sub(r"\[(?:\\.|[^\]\\])*\]", "C", re.sub(r"\\.", "E", source))
+    if re.search(r"[*+]|\{\d*,\}", plain):
+        return False
+    depth = 0
+    for char in plain:
+        depth += char == "("
+        depth -= char == ")"
+        if char == "|" and depth == 0:
+            return False
+    return True
+
+
+def unbounded_zod_strings(text: str) -> int:
+    """Zod string schemas in `text` (`z.string()`, `z.coerce.string()`, `z.email()`, `z.url()`) whose own chain holds
+    no length bound: none of ZOD_BOUNDS and no `.regex()` with a bounded pattern."""
+    if not ZOD_TRIGGER.search(text):
+        return 0
+    code, regexes = js_code(text)
+    total = 0
+    for found in ZOD_STRING.finditer(code):
+        bounded = False
+        for name, at in js_chain(code, found.end() - 1):
+            if name in ZOD_BOUNDS:
+                bounded = True
+            elif name == "regex":
+                begins = at + len(code[at:]) - len(code[at:].lstrip())
+                bounded = bounded or bounded_pattern(regexes.get(begins, ""))
+        total += not bounded
+    return total
+
+
+def _field_bound(call: Any) -> bool:
+    return isinstance(call, ast.Call) and any(keyword.arg == "max_length" for keyword in call.keywords)
+
+
+def _unbounded_str(annotation: Any) -> bool:
+    """True when a Pydantic field's annotation holds a `str` that nothing in the annotation bounds."""
+    if isinstance(annotation, ast.Name):
+        return annotation.id == "str"
+    if isinstance(annotation, ast.Call):  # constr(max_length=...)
+        named = annotation.func.attr if isinstance(annotation.func, ast.Attribute) else getattr(annotation.func, "id", "")
+        return named == "constr" and not _field_bound(annotation)
+    if isinstance(annotation, ast.BinOp):  # str | None
+        return _unbounded_str(annotation.left) or _unbounded_str(annotation.right)
+    if isinstance(annotation, ast.Subscript):
+        outer = annotation.value.attr if isinstance(annotation.value, ast.Attribute) else getattr(annotation.value, "id", "")
+        inner = annotation.slice
+        parts = list(inner.elts) if isinstance(inner, ast.Tuple) else [inner]
+        if outer == "Literal":
+            return False
+        if outer == "Annotated":  # Annotated[str, Field(max_length=...)] or StringConstraints(max_length=...)
+            return bool(parts) and _unbounded_str(parts[0]) and not any(_field_bound(part) for part in parts[1:])
+        return any(_unbounded_str(part) for part in parts)
+    return False
+
+
+def unbounded_pydantic_strings(text: str) -> Optional[int]:
+    """`str` fields with no `max_length` in the Pydantic models of a Python file: classes that derive from
+    `BaseModel`, or from a model defined earlier in the same file. None when Python 3.9 cannot parse the file."""
+    if "BaseModel" not in text:
+        return 0
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError):
+        return None
+    models = {"BaseModel"}
+    total = 0
+    for node in ast.walk(tree):  # breadth first, so a class is met after the ones above it at the same depth
+        if not isinstance(node, ast.ClassDef):
+            continue
+        bases = {base.attr if isinstance(base, ast.Attribute) else getattr(base, "id", "") for base in node.bases}
+        if not bases & models:
+            continue
+        models.add(node.name)
+        for line in node.body:
+            if isinstance(line, ast.AnnAssign) and _unbounded_str(line.annotation):
+                value = line.value
+                is_field = isinstance(value, ast.Call) and (
+                    value.func.attr if isinstance(value.func, ast.Attribute) else getattr(value.func, "id", "")) == "Field"
+                total += not (is_field and _field_bound(value))
+    return total
+
+
+def _counted_files(counts: List[Tuple[int, str]], note: str = "") -> Result:
+    counts.sort(key=lambda item: (-item[0], item[1]))
+    detail = ", ".join(f"{name} {hits}" for hits, name in counts[:3])
+    return counted(sum(hits for hits, _ in counts), "; ".join(part for part in (detail, note) if part))
+
+
+def sec_11(repo: Repo) -> Result:
+    """SEC-11: input schemas bound their strings (Issue #230). Counted: Zod string schemas and Pydantic `str` fields
+    with no length bound, outside tests and outside the screens (a screen is not a server entry point)."""
+    screens = set(repo.screen_files(JS_SUFFIXES))
+    counts: List[Tuple[int, str]] = []
+    unread = 0
+    for name in repo.source_files():
+        if name.endswith(JS_SUFFIXES) and name not in screens:
+            hits: Optional[int] = unbounded_zod_strings(repo.read(name))
+        elif name.endswith(".py"):
+            hits = unbounded_pydantic_strings(repo.read(name))
+            unread += hits is None
+        else:
+            continue
+        if hits:
+            counts.append((hits, name))
+    return _counted_files(counts, f"{unread} Python file(s) with models could not be parsed and are not counted" if unread else "")
+
+
+def sec_12(repo: Repo) -> Result:
+    """SEC-12: the browser's own writes to the database may not grow in number (Issue #230). Counted: `.from(...)`
+    chains with `.insert(`, `.update(`, `.upsert(` or `.delete(` in the front end's code (the root `src/`), outside
+    server code: a `.server.` or `.functions.` file, a `server/` or `functions/` folder, and the record's `server` lane."""
+    server_lane = repo.lanes.get("server", [])
+    counts: List[Tuple[int, str]] = []
+    for name in repo.source_files():
+        if not (name.endswith(JS_SUFFIXES) and BROWSER_SOURCE.search(name)):
+            continue
+        if SERVER_SOURCE.search(name) or matches_any(name, server_lane):
+            continue
+        text = repo.read(name)
+        if not SUPABASE_FROM.search(text):
+            continue
+        code, _ = js_code(text)
+        hits = sum(
+            1 for found in SUPABASE_FROM.finditer(code)
+            if not SUPABASE_STORAGE.search(code, max(0, found.start() - 40), found.start())
+            and SUPABASE_WRITES.intersection(step for step, _ in js_chain(code, found.end() - 1))
+        )
+        if hits:
+            counts.append((hits, name))
+    return _counted_files(counts)
+
+
+TEXT_CAP_TEST = "supabase/tests/kit_text_columns_capped.test.sql"
+# SHA-256 of the kit's test with its two marked blocks emptied (`text_cap_parts`). A test in claude-repo-template
+# keeps it equal to the file the template ships, so a project's copy that differs anywhere else is seen.
+TEXT_CAP_BODY = "92d81e2b7fd3fc5e0bee2deee6cec0bbc04cabf8c2568a48f570d8a6772d6550"
+TEXT_CAP_BLOCK = re.compile(r"(?ms)^([ \t]*-- (switch|exceptions):begin[^\n]*\n)(.*?)(^[ \t]*-- \2:end)")
+TEXT_CAP_EXCEPTION = re.compile(r"\A,\s*'([^'\s]+\.[^'\s]+)'\Z")
+SQL_TESTS_RUN = re.compile(r"\bsupabase\s+(?:db\s+test|test\s+db)\b|\bpg_prove\b")
+
+
+def text_cap_parts(text: str) -> Optional[Tuple[str, str, List[str]]]:
+    """The kit's column-cap test in three parts: the SHA-256 of everything outside its two marked blocks, what the
+    `switch` block holds, and the lines of the `exceptions` block. Line endings, spaces at the end of a line and blank
+    lines at the end of the file are not compared: an editor or a formatter changes them. None when a block's marks
+    are missing (a block written twice leaves its extra marks in the hashed part, so it is seen there)."""
+    text = "\n".join(line.rstrip() for line in text.split("\n")).rstrip("\n") + "\n"  # rstrip drops CRLF's \r too
+    blocks = {found.group(2): found.group(3) for found in TEXT_CAP_BLOCK.finditer(text)}
+    if sorted(blocks) != ["exceptions", "switch"]:
+        return None
+    body = TEXT_CAP_BLOCK.sub(lambda found: found.group(1) + found.group(4), text)
+    lines = [line.strip() for line in blocks["exceptions"].split("\n") if line.strip()]
+    return hashlib.sha256(body.encode("utf-8")).hexdigest(), blocks["switch"].strip(), lines
+
+
+def uncapped_columns(repo: Repo) -> Tuple[List[str], int]:
+    """The columns the owner excused from SEC-10 (`uncapped_columns` in the record), and how many entries do not
+    count. An entry needs `column` (`table.column`), `reason`, `approved_by` and `date`."""
+    entries = repo.record.get("uncapped_columns")
+    entries = entries if isinstance(entries, list) else []
+    keys = ("column", "reason", "approved_by", "date")
+    valid = [
+        entry["column"].strip() for entry in entries
+        if isinstance(entry, dict) and all(isinstance(entry.get(key), str) and entry[key].strip() for key in keys)
+        and re.fullmatch(r"[^'\s.]+\.[^'\s.]+", entry["column"].strip())
+    ]
+    return valid, len(entries) - len(valid)
+
+
+def sec_10(repo: Repo) -> Result:
+    """SEC-10: the database caps every text and JSON column a client can write (Issue #230). The kit's SQL test
+    reads the database's catalog; the checker decides that the test is the kit's, switched on, holds exactly the
+    owner's exceptions, and is run."""
+    if not repo.under("supabase/"):
+        return na("no supabase/ folder")
+    if not repo.has(TEXT_CAP_TEST):
+        return bad(f"{TEXT_CAP_TEST} is missing (a kit update brings it to a web project whose back end is Lovable Cloud)")
+    parts = text_cap_parts(repo.read(TEXT_CAP_TEST))
+    if parts is None or parts[0] != TEXT_CAP_BODY:
+        return bad(f"{TEXT_CAP_TEST} differs from the kit's copy outside its two marked blocks (a kit update restores it)")
+    _, switch, lines = parts
+    problems = []
+    if switch:
+        problems.append("the test is switched off: delete the `todo` line between its switch marks, then cap or record each column it names")
+    recorded, invalid = uncapped_columns(repo)
+    if invalid:
+        problems.append(f"{invalid} entr{'y' if invalid == 1 else 'ies'} of `uncapped_columns` lack `column` (table.column), `reason`, `approved_by` or `date`")
+    listed = [found.group(1) for found in map(TEXT_CAP_EXCEPTION.match, lines) if found]
+    if len(listed) != len(lines):
+        problems.append("the test's exceptions block holds a line that is not `, 'table.column'`")
+    if sorted(listed) != sorted(recorded):
+        only_test = sorted(set(listed) - set(recorded))
+        only_record = sorted(set(recorded) - set(listed))
+        problems.append(
+            "the test's exceptions and the record's `uncapped_columns` differ ("
+            + "; ".join(part for part in (
+                f"only in the test: {', '.join(only_test[:4])}" if only_test else "",
+                f"only in the record: {', '.join(only_record[:4])}" if only_record else "",
+                "an entry is repeated" if not (only_test or only_record) else "") if part)
+            + "): the block holds one line `, 'table.column'` for each recorded entry")
+    if not SQL_TESTS_RUN.search(repo.check_text()):
+        problems.append("neither a workflow nor the check command runs the SQL tests (`supabase test db` or `pg_prove`)")
+    return bad("; ".join(problems)) if problems else ok(f"{len(recorded)} recorded exception(s)")
+
+
+SQL_TEST_FILE = re.compile(r"(?:^|/)tests?/(?:.*/)?[^/]+\.sql\Z")
+SQL_DOLLAR_QUOTE = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$")
+
+
+def sql_without_comments(text: str) -> str:
+    """`text` with its `--` and `/* */` comments blanked, in one pass. A quoted string ('...') or dollar-quoted body
+    ($$...$$) is kept whole, so `'uploads/*'` opens no comment. An unclosed `/*` or quote is read as plain text."""
+    out: List[str] = []
+    size = len(text)
+    i = start = 0
+    no_close = size + 1  # where the last failed search for "*/" began: none is after it, so later "/*" need no search
+    while i < size:
+        char = text[i]
+        if char == "-" and text.startswith("--", i):
+            end = text.find("\n", i)
+            end = size if end < 0 else end
+            out.append(text[start:i])
+            start = i = end
+        elif char == "/" and text.startswith("/*", i):
+            end = -1 if i >= no_close else text.find("*/", i + 2)
+            if end < 0:
+                no_close = min(no_close, i)
+                i += 2
+                continue
+            out.append(text[start:i] + " ")
+            start = i = end + 2
+        elif char == "'":
+            end = i + 1
+            while True:
+                end = text.find("'", end)
+                if end < 0 or not text.startswith("''", end):
+                    break
+                end += 2
+            i = i + 1 if end < 0 else end + 1
+        elif char == "$":
+            tag = SQL_DOLLAR_QUOTE.match(text, i)
+            end = text.find(tag.group(0), tag.end()) if tag else -1
+            i = i + 1 if end < 0 else end + len(tag.group(0))  # type: ignore[union-attr]
+        else:
+            i += 1
+    out.append(text[start:])
+    return "".join(out)
+# pgTAP's ways of running a statement to see whether the database accepts or refuses it.
+SQL_GUARD_PROBE = re.compile(r"\b(?:throws_ok|throws_like|throws_ilike|throws_matching|throws_imatching|lives_ok)\s*\(", re.I)
+# Naming the role the statements run as: SET [LOCAL|SESSION] ROLE x (not NONE or DEFAULT), SET SESSION AUTHORIZATION,
+# set_config('role', ...), and the Supabase test helpers' authenticate_as.
+SQL_ROLE_SET = re.compile(
+    r"\bset\s+(?:local\s+|session\s+)?role\s*(?!(?:to\s+|=\s*)?(?:none|default)\b)(?:to\s+|=\s*)?['\"\w]"
+    r"|\bset\s+(?:local\s+|session\s+)?session\s+authorization\s+(?!default\b)['\"\w]"
+    r"|\bset_config\s*\(\s*'role'|\bauthenticate_as\w*\s*\(", re.I)
+
+
+def test_14(repo: Repo) -> Result:
+    """TEST-14: a test for a guard runs as the role that triggers it (Issue #230). Counted: SQL test files that run a
+    statement to see whether the database refuses it and never set the role they run as, so they ran as the
+    database's owner, for whom grants and row policies do not hold."""
+    tests = [name for name in repo.files if SQL_TEST_FILE.search(name)]
+    if not tests:
+        return na("no SQL tests")
+    flagged = []
+    for name in tests:
+        code = sql_without_comments(repo.read(name))
+        if SQL_GUARD_PROBE.search(code) and not SQL_ROLE_SET.search(code):
+            flagged.append(name)
+    return counted(len(flagged), ", ".join(flagged[:3]))
 
 
 def mobile_1(repo: Repo) -> Result:
@@ -2284,6 +2826,11 @@ RULES: List[Rule] = [
     Rule("LAYOUT-7", "service", "should", "auto", "An app is one repository: the back end in backend/", layout_7),
     Rule("CODE-1", "all", "should", "ratchet", "No number written where it is used", code_1, blocks=False),
     Rule("LAYOUT-5", "all", "must", "auto", "The record states exposure, accounts and phone plans", layout_5, older="should"),
+    Rule("TEST-14", "all", "should", "ratchet", "A test of a guard names the role it runs as", test_14),
+    Rule("SEC-10", "web", "should", "auto", "The database caps every text and JSON column a client can write", sec_10,
+         trial="bmodbridge-mobile-dev 2026-11-28"),
+    Rule("SEC-11", "app", "should", "ratchet", "Input schemas bound every string", sec_11),
+    Rule("SEC-12", "web", "should", "ratchet", "The browser's direct writes to the database do not grow", sec_12),
 ]
 
 # The version of the standard that added each rule, for `--to-judge --since` (what a steward judges after an
@@ -2354,6 +2901,9 @@ RULE_SINCE: Dict[str, str] = {
     "3.8": (
         "VER-7 VER-8 REPO-12"
     ),
+    "3.9": (
+        "SEC-10 SEC-11 SEC-12 TEST-14"
+    ),
 }
 
 
@@ -2383,6 +2933,67 @@ def load_baseline(path: Path) -> Dict[str, int]:
     return {str(k): v for k, v in counts.items() if isinstance(v, int) and not isinstance(v, bool)}
 
 
+def count_by_method(repo: Repo, rule: str, method: int) -> Optional[int]:
+    """What `rule` counted in `repo` by an older method, or None when the checker no longer holds that method. Used by
+    --extend-baseline only, at a change of method."""
+    if (rule, method) == ("CODE-1", 1):
+        return code_1(repo, magic_code_method_1).count
+    return None
+
+
+def count_method(rule: str) -> int:
+    """The way the checker counts `rule` today (COUNT_METHODS)."""
+    return COUNT_METHODS.get(rule, FIRST_METHOD)
+
+
+def version_key(version: Any) -> Tuple[int, ...]:
+    """'3.10' -> (3, 10), so that versions order as numbers do; nothing readable -> (), before every version."""
+    return tuple(int(part) for part in re.findall(r"\d+", version)) if isinstance(version, str) else ()
+
+
+def stored_methods(stored: Any) -> Tuple[Dict[str, int], List[str]]:
+    """The method each rule of COUNT_METHODS was counted with in a baseline, and what is wrong with its "methods".
+
+    Without an entry the baseline's own `standard_version` says it (METHOD_SINCE): the checker of that version wrote the
+    figure, so deleting an entry forgives nothing. An entry is believed only if the checker could have written it: a
+    whole number, of a rule that has more than one method, and not below what the version already implies. Anything
+    else is a corrupt baseline, and --extend-baseline then changes nothing."""
+    raw = stored.get("methods", {}) if isinstance(stored, dict) else {}
+    version = stored.get("standard_version") if isinstance(stored, dict) else None
+    methods = {
+        rule: max([FIRST_METHOD] + [m for m, since in METHOD_SINCE.get(rule, {}).items() if version_key(since) <= version_key(version)])
+        for rule in COUNT_METHODS
+    }
+    if not isinstance(raw, dict):
+        return methods, ['"methods" is not an object']
+    problems = []
+    for rule, method in raw.items():
+        if rule not in COUNT_METHODS:
+            problems.append(f'"methods" names {rule}, which has only ever been counted one way')
+        elif not isinstance(method, int) or isinstance(method, bool) or method < FIRST_METHOD:
+            problems.append(f'"methods" gives {rule} the method {json.dumps(method)}, which is not a whole number of {FIRST_METHOD} or more')
+        elif method < methods[rule]:
+            problems.append(f'"methods" gives {rule} the method {method}, but a baseline of standard {version} is method {methods[rule]}')
+        else:
+            methods[rule] = method
+    return methods, problems
+
+
+def load_methods(path: Path) -> Optional[Dict[str, int]]:
+    """The methods of a baseline file's counts, for evaluate()'s hint; None when the file or its "methods" cannot be
+    believed (no hint is given then)."""
+    try:
+        methods, problems = stored_methods(json.loads(path.read_text(encoding="utf-8")))
+    except (OSError, ValueError):
+        return None
+    return None if problems else methods
+
+
+def methods_of(counts: Dict[str, Any]) -> Dict[str, int]:
+    """What a baseline holding `counts`, all taken today, records under "methods": only what is not method 1."""
+    return {rule: count_method(rule) for rule in sorted(counts) if count_method(rule) != FIRST_METHOD}
+
+
 def load_held(path: Path) -> List[str]:
     """Rules that already failed when the project adopted the kit: reported, never blocking ("What may block")."""
     try:
@@ -2392,7 +3003,9 @@ def load_held(path: Path) -> List[str]:
     return [str(rule) for rule in held] if isinstance(held, list) else []
 
 
-def evaluate(repo: Repo, baseline: Dict[str, int]) -> List[Finding]:
+def evaluate(repo: Repo, baseline: Dict[str, int], methods: Optional[Dict[str, int]] = None) -> List[Finding]:
+    """`methods`, when given, is what the baseline file records under "methods": a count that fails against a figure
+    taken with an older method says so, because the cure is to re-record it, not to change the code."""
     excepted, _ = read_exceptions(repo)
     excepted.pop("__stale__", None)
 
@@ -2420,6 +3033,10 @@ def evaluate(repo: Repo, baseline: Dict[str, int]) -> List[Finding]:
             note = f"count {count}, allowed {allowed}"
             if result.detail:
                 note += f" ({result.detail})"
+            if (status == "fail" and methods is not None and rule.id in baseline and rule.id in COUNT_METHODS
+                    and methods.get(rule.id, count_method(rule.id)) < count_method(rule.id)):
+                note += ("; the way this is counted changed and the baseline holds the old figure: run "
+                         f"`python3 scripts/{CHECKER_NAME} --extend-baseline` once to re-record it")
             finding = Finding(rule, status, note, count, allowed)
         else:
             finding = Finding(rule, result.status, result.detail)
@@ -2845,7 +3462,8 @@ def run(argv: Optional[List[str]] = None) -> int:
         "--extend-baseline",
         action="store_true",
         help="record today's count for counted rules the baseline does not hold yet (a rule that a newer version of "
-        "the standard added); counts already recorded are left as they are",
+        "the standard added), and re-record, once, a count taken before the checker changed the way it counts that "
+        "rule; other counts already recorded are left as they are",
     )
     parser.add_argument("--report-only", action="store_true", help="always exit 0")
     parser.add_argument("--record", help="read the project's facts from this file instead of its standard.json")
@@ -2922,14 +3540,59 @@ def run(argv: Optional[List[str]] = None) -> int:
         except (OSError, ValueError, KeyError, TypeError) as error:
             print(f"cannot read {baseline_path}: {error}", file=sys.stderr)
             return 2
+        methods, problems = stored_methods(stored)
+        if problems:
+            for problem in problems:
+                print(f"cannot extend {baseline_path}: {problem}. Nothing was changed: put the file right first.", file=sys.stderr)
+            return 2
         findings_now = evaluate(repo, {})
         added = {
             f.rule.id: f.count
             for f in findings_now
             if f.rule.kind == "ratchet" and f.count is not None and f.rule.id not in held
         }
+        # A count the baseline holds that was taken with an older method is re-recorded once: the kit changed how it
+        # counts, the project changed nothing. Only a rule of COUNT_METHODS can be, and only from a lower method the
+        # baseline can truly have had (stored_methods) to the checker's. What the project was over its old figure,
+        # counted the old way, it is over the new one (the ratchet's debt stays); what it was under is not kept, so it
+        # starts level. A count that merely rose, with the method unchanged, is never touched.
+        recounted: Dict[str, int] = {}
+        settled: Dict[str, int] = {}
+        entries = stored.get("methods", {})
+        for f in findings_now:
+            rule = f.rule.id
+            if rule not in COUNT_METHODS or f.rule.kind != "ratchet" or f.count is None or rule not in held:
+                continue
+            old_method = methods[rule]
+            if old_method >= count_method(rule):
+                if rule not in entries:
+                    settled[rule] = old_method
+                    print(f"not re-recorded: {rule} (a baseline of standard {stored.get('standard_version')} already holds "
+                          "the figure as it is counted now)")
+                continue
+            old_count = count_by_method(repo, rule, old_method)
+            if old_count is None:
+                print(f"not re-recorded: {rule} (its figure was taken with method {old_method}, which this checker can no "
+                      "longer count, so what was over it cannot be carried: the figure is left as it is)")
+                continue
+            before = held[rule] if isinstance(held[rule], int) and not isinstance(held[rule], bool) else 0
+            over, under = max(0, old_count - before), max(0, before - old_count)
+            recounted[rule] = max(0, f.count - over)
+            over_now = f.count - recounted[rule]
+            if over and over_now == over:
+                carried = f", {over} over as before"
+            elif over:
+                carried = f", {over_now} over where it was {over} (a figure cannot go below 0)"
+            else:
+                carried = f", the {under} it was under are not kept" if under else ""
+            print(f"re-recorded: {rule} {held[rule]} -> {recounted[rule]}{carried} "
+                  "(the way it is counted changed in this kit version)")
+        held.update(recounted)
         if added:
             held.update(added)
+        fresh = {**methods_of({**added, **recounted}), **settled}
+        if fresh:
+            stored["methods"] = dict(sorted({**entries, **fresh}.items()))
         # A rule the checker decides that fails today and was not held: a newer checker judges something it did not
         # before (requirements files, 3.1.1). The change under test did not cause it, so it is held, as on adoption.
         already = stored.get("held", []) if isinstance(stored.get("held"), list) else []
@@ -2939,8 +3602,18 @@ def run(argv: Optional[List[str]] = None) -> int:
         )
         if newly:
             stored["held"] = sorted(set(already) | set(newly))
-        if added or newly or stored.get("standard_version") != STANDARD_VERSION:
-            stored["standard_version"] = STANDARD_VERSION  # the baseline now holds this version's counts
+        # A figure still at an older method that this run could not re-record (the rule gave no count: not asked, or
+        # it does not apply today; or the checker no longer holds that method) keeps the file at its version: the
+        # version is what says such a figure is an old one, so raising it would have a later run take the figure for a
+        # new one and never carry what was over it.
+        waiting = sorted(rule for rule in COUNT_METHODS if rule in held and rule not in recounted and methods[rule] < count_method(rule))
+        if waiting and stored.get("standard_version") != STANDARD_VERSION:
+            print(f"standard_version stays {stored.get('standard_version')}: {', '.join(waiting)} could not be re-recorded in this "
+                  "run and is still to be")
+        stamp = not waiting and stored.get("standard_version") != STANDARD_VERSION
+        if added or recounted or settled or newly or stamp:
+            if not waiting:
+                stored["standard_version"] = STANDARD_VERSION  # the baseline now holds this version's counts
             baseline_path.write_text(json.dumps(stored, indent=2) + "\n", encoding="utf-8")
         print("added to the baseline: " + (", ".join(f"{rule} {count}" for rule, count in sorted(added.items())) or "nothing")
               + ("; held (reported, not blocking): " + ", ".join(newly) if newly else ""))
@@ -2952,6 +3625,8 @@ def run(argv: Optional[List[str]] = None) -> int:
             if f.rule.kind == "ratchet" and f.count is not None
         }
         content: Dict[str, Any] = {"standard_version": STANDARD_VERSION, "counts": counts}
+        if methods_of(counts):
+            content["methods"] = methods_of(counts)
         # A rule the checker decides that fails today is held too: on adoption it was already failing, so it is
         # reported and does not block until it is put right ("What may block").
         failing = sorted(
@@ -2974,7 +3649,7 @@ def run(argv: Optional[List[str]] = None) -> int:
         print(f"wrote {baseline_path} with {len(counts)} counts")
         return 0
 
-    findings = evaluate(repo, load_baseline(baseline_path))
+    findings = evaluate(repo, load_baseline(baseline_path), load_methods(baseline_path))
     print({"text": as_text, "json": as_json, "markdown": as_markdown}[args.format](repo, findings))
     if args.report_only:
         return 0
