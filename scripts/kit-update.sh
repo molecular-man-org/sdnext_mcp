@@ -148,7 +148,7 @@ changed=()
 others=()
 for name in ${names[@]+"${names[@]}"}; do
   changed+=("$name")
-  if ! printf '%s\n' "$name" | grep -q -E "$kit"; then others+=("$name"); fi
+  if ! grep -q -E "$kit" <<<"$name"; then others+=("$name"); fi
 done
 
 # A newer version of the standard may count something it did not count before. Such a rule starts at today's
@@ -223,7 +223,7 @@ for name in ${names[@]+"${names[@]}"}; do
   kind=real
   if formatting_only "$name"; then kind=formatting; fi  # read before the stages go, at `git add`
   # Without a stage 3 `git checkout --theirs` would quietly write the project's committed file back: ask first.
-  if printf '%s\n' "$name" | grep -q -E "$kit" && git cat-file -e ":3:$name" 2>/dev/null \
+  if grep -q -E "$kit" <<<"$name" && git cat-file -e ":3:$name" 2>/dev/null \
     && git checkout --theirs -- "$name" 2>/dev/null && ! grep -q -E "$markers" "$name" && git add -- "$name"; then
     if [ "$kind" = formatting ]; then formatted+=("$name"); else replaced+=("$name"); fi
   else
