@@ -60,7 +60,7 @@ sha256() {
 
 install_tool() {
   local tool=$1 version=$2 url=$3 want work
-  if [ -x "$dest/$tool" ] && { "$dest/$tool" version 2>/dev/null || "$dest/$tool" --version 2>/dev/null; } | grep -q "$version"; then
+  if [ -x "$dest/$tool" ] && grep -q "$version" < <("$dest/$tool" version 2>/dev/null || "$dest/$tool" --version 2>/dev/null); then
     echo "$tool $version is already in $dest"
     return 0
   fi
@@ -70,7 +70,7 @@ install_tool() {
   # seconds and not a red run (reported 2026-10-28). The download is verified against its checksum afterwards.
   # --retry-all-errors needs curl 7.71 or newer; an older curl still retries the errors it knows as transient.
   retry_all=""
-  if curl --help all 2>/dev/null | grep -q -- '--retry-all-errors'; then retry_all="--retry-all-errors"; fi
+  if grep -q -- '--retry-all-errors' < <(curl --help all 2>/dev/null); then retry_all="--retry-all-errors"; fi
   # shellcheck disable=SC2086  # retry_all is one flag or nothing
   curl -fsSL --retry 5 $retry_all --retry-delay 5 --retry-max-time 120 --connect-timeout 20 --max-time 180 \
     -o "$work/download" "$url"
